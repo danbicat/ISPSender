@@ -1,5 +1,7 @@
 package net.transferproxy.ispsender.listener;
 
+import io.netty.util.AttributeKey;
+
 import net.transferproxy.api.event.listener.ReadyListener;
 import net.transferproxy.api.network.connection.PlayerConnection;
 import net.transferproxy.ispsender.config.ConfigurationStore;
@@ -25,6 +27,9 @@ public final class ISPReadyListener implements ReadyListener {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(ISPReadyListener.class);
 
+    private static final AttributeKey<Boolean> HANDLED =
+            AttributeKey.valueOf(ISPReadyListener.class, "handled");
+
     private final IPInfoDatabase database;
     private final ConfigurationStore settings;
     private final HealthMonitor health;
@@ -46,6 +51,10 @@ public final class ISPReadyListener implements ReadyListener {
 
     @Override
     public void handle(final @NotNull PlayerConnection connection) {
+        // A client can send its information packet many times, and each one fires this event.
+        if (connection.getChannel().attr(HANDLED).setIfAbsent(true) != null) {
+            return;
+        }
         final InetAddress address = getAddress(connection);
         final IPInfoRecord record = this.database.lookup(address);
         final ConfigurationStore.Snapshot snapshot = settings.current();

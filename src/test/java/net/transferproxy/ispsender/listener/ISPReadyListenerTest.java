@@ -92,4 +92,17 @@ class ISPReadyListenerTest {
                 List.of(MiniMessage.miniMessage().deserialize("<yellow>잠시 후 다시 접속하세요")),
                 disconnects);
     }
+
+    @Test
+    void aConnectionThatReportsReadyAgainIsRefusedAndRecordedOnce() {
+        var listener = listener(new ISPSenderConfiguration());
+        var alice = player("Alice");
+        for (int i = 0; i < 50; i++) listener.handle(alice);
+        assertEquals(1, disconnects.size());
+        assertEquals(1, logs.recent().size());
+        // Every new connection still counts, also from the same player.
+        listener.handle(player("Alice"));
+        assertEquals(2, disconnects.size());
+        assertEquals(2, logs.recent().size());
+    }
 }

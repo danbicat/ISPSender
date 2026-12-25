@@ -405,4 +405,19 @@ class ConfigurationTest {
         for (int i = 0; i < 5; i++)
             assertTrue(Files.readString(copies.get(i)).contains("edit" + (i + 3) + "."));
     }
+
+    @Test
+    void aRefusalMessageThatCannotBeShownIsRejectedOnlyWhenItChanges() throws Exception {
+        var config = new ISPSenderConfiguration();
+        config.setNoServerMessage("§c닫힘");
+        // Already in the file: startup and other saves go on.
+        var store = new ConfigurationStore(dir.resolve("config.yml"), config);
+        store.save(Map.of("fallback-enabled", false));
+        assertFalse(store.current().config().isFallbackEnabled());
+        store.save(Map.of("no-server-message", "<red>닫힘"));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> store.save(Map.of("no-server-message", "§a닫힘")));
+        assertEquals("<red>닫힘", store.current().config().getNoServerMessage());
+    }
 }

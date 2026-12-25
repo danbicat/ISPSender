@@ -1,5 +1,7 @@
 package net.transferproxy.ispsender.config;
 
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.transferproxy.ispsender.health.HealthMonitor;
 
 import org.jetbrains.annotations.Nullable;
@@ -14,6 +16,8 @@ public final class ISPSenderConfiguration {
     public static final String TOKEN_PLACEHOLDER = "YOUR_IPINFO_TOKEN";
     public static final String TOKEN_ENVIRONMENT_KEY = "IPINFO_TOKEN";
     public static final String DISCORD_WEBHOOK_ENVIRONMENT_KEY = "ISPSENDER_DISCORD_WEBHOOK";
+    public static final String DEFAULT_NO_SERVER_MESSAGE =
+            "<red>No server is available for your connection.";
     private static final Pattern DISCORD_WEBHOOK =
             Pattern.compile(
                     "^https://(?:ptb\\.|canary\\.)?discord(?:app)?\\.com/api(?:/v\\d+)?/webhooks/\\d+/[A-Za-z0-9_-]+$");
@@ -35,7 +39,7 @@ public final class ISPSenderConfiguration {
     private int healthCheckTimeoutMillis = 2000;
     private String healthCheckMode = "minecraft";
     private int healthFailureThreshold = 2;
-    private String noServerMessage = "<red>No server is available for your connection.";
+    private String noServerMessage = DEFAULT_NO_SERVER_MESSAGE;
     private boolean webEnabled;
     private String webBind = "127.0.0.1";
     private int webPort = 8080;
@@ -126,6 +130,15 @@ public final class ISPSenderConfiguration {
 
     public static boolean isDiscordWebhook(final @Nullable String value) {
         return value != null && DISCORD_WEBHOOK.matcher(value).matches();
+    }
+
+    /** The message as a component, or null when it is not valid MiniMessage (§ codes are not). */
+    public static @Nullable Component parseMessage(final String value) {
+        try {
+            return MiniMessage.miniMessage().deserialize(value);
+        } catch (final RuntimeException e) {
+            return null;
+        }
     }
 
     /** The probe mode used by health checks. */

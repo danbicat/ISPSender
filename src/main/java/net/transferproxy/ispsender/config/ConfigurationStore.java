@@ -1,5 +1,6 @@
 package net.transferproxy.ispsender.config;
 
+import net.kyori.adventure.text.Component;
 import net.transferproxy.api.util.ResourceUtil;
 import net.transferproxy.ispsender.data.ServerPool;
 import net.transferproxy.ispsender.database.IPInfoRecord;
@@ -24,7 +25,8 @@ public final class ConfigurationStore {
     private static final DateTimeFormatter BACKUP_TIME =
             DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS");
 
-    public record Snapshot(ISPSenderConfiguration config, RoutingTable routing) {}
+    public record Snapshot(
+            ISPSenderConfiguration config, RoutingTable routing, Component noServerMessage) {}
 
     private final Path path;
     private volatile Snapshot current;
@@ -35,7 +37,7 @@ public final class ConfigurationStore {
         this.path = path;
         // The panel validates its own settings when it starts.
         config.validateCore();
-        current = new Snapshot(config, RoutingTable.build(config));
+        current = new Snapshot(config, RoutingTable.build(config), startupMessage(config));
         try {
             lastSeen = contents();
         } catch (IOException e) {
@@ -115,13 +117,22 @@ public final class ConfigurationStore {
                 || !Objects.equals(next.getWebBind(), previous.getWebBind())
                 || !Objects.equals(next.getWebPassword(), previous.getWebPassword()))
             next.validatePanel();
+        // The same for the message: an old bad one keeps the default text it got at startup.
+        Component message = current.noServerMessage();
+        if (!next.getNoServerMessage().equals(previous.getNoServerMessage())) {
+            message = ISPSenderConfiguration.parseMessage(next.getNoServerMessage());
+            if (message == null)
+                throw new IllegalArgumentException(
+                        "no-server-message must be MiniMessage, for example <red> instead of a"
+                                + " section sign color code");
+        }
         // An old bad route is ignored and logged as at startup, so 'fallback on' still works.
         boolean checkRoutes = checkAllRoutes || routesChanged(previous, next);
         if (checkRoutes) validateRoutes(next);
         RoutingTable routing = RoutingTable.build(next);
         if (checkRoutes && routing.allServers().size() > 4096)
             throw new IllegalArgumentException("Maximum 4096 distinct servers");
-        Snapshot snapshot = new Snapshot(next, routing);
+        Snapshot snapshot = new Snapshot(next, routing, message);
         Files.createDirectories(path.toAbsolutePath().getParent());
         Path temp = Files.createTempFile(path.toAbsolutePath().getParent(), "config-", ".tmp");
         try {
@@ -146,6 +157,16 @@ public final class ConfigurationStore {
         }
         current = snapshot;
         return snapshot;
+    }
+
+    private static Component startupMessage(ISPSenderConfiguration config) {
+        Component message = ISPSenderConfiguration.parseMessage(config.getNoServerMessage());
+        if (message != null) return message;
+        LOGGER.warn(
+                "no-server-message is not valid MiniMessage (section sign color codes are not"
+                        + " supported), so refused players see the default message");
+        return ISPSenderConfiguration.parseMessage(
+                ISPSenderConfiguration.DEFAULT_NO_SERVER_MESSAGE);
     }
 
     private byte[] contents() throws IOException {

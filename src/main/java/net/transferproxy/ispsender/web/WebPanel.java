@@ -252,6 +252,18 @@ public final class WebPanel implements AutoCloseable {
                             Map.of("error", "Discord 웹훅 URL 형식이 올바르지 않습니다."));
                     return;
                 }
+                if (changes.get("no-server-message") instanceof String message
+                        && !message.equals(store.current().config().getNoServerMessage())
+                        && ISPSenderConfiguration.parseMessage(message) == null) {
+                    respond(
+                            exchange,
+                            400,
+                            Map.of(
+                                    "error",
+                                    "연결 거절 메시지에 § 색 코드는 쓸 수 없습니다. <red> 같은 MiniMessage"
+                                            + " 태그를 사용하세요."));
+                    return;
+                }
                 // A new address must work after the restart, or the panel locks itself out.
                 if (changes.get("web-bind") instanceof String bind
                         && !bind.equals(store.current().config().getWebBind())) validateBind(bind);

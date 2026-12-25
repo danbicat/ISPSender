@@ -409,6 +409,18 @@ class WebPanelTest {
                                         "{\"discord-webhook-url\":\"\"}",
                                         csrf)
                                 .statusCode());
+                var badMessage =
+                        send(
+                                client,
+                                base,
+                                "/api/config",
+                                "PUT",
+                                "{\"no-server-message\":\"\u00a7c닫힘\"}",
+                                csrf);
+                assertEquals(400, badMessage.statusCode());
+                assertEquals(
+                        "연결 거절 메시지에 § 색 코드는 쓸 수 없습니다. <red> 같은 MiniMessage 태그를 사용하세요.",
+                        json(badMessage).get("error").getAsString());
                 assertEquals(
                         400,
                         send(

@@ -1,6 +1,5 @@
 package net.transferproxy.ispsender.listener;
 
-import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.transferproxy.api.event.listener.ReadyListener;
 import net.transferproxy.api.network.connection.PlayerConnection;
 import net.transferproxy.ispsender.config.ConfigurationStore;
@@ -61,8 +60,7 @@ public final class ISPReadyListener implements ReadyListener {
                     connection.getName(),
                     describe(address, record));
             notifyNoRoute();
-            connection.disconnect(
-                    MiniMessage.miniMessage().deserialize(snapshot.config().getNoServerMessage()));
+            connection.disconnect(snapshot.noServerMessage());
             return;
         }
 

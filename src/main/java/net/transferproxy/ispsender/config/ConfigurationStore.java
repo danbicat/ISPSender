@@ -5,6 +5,8 @@ import net.transferproxy.ispsender.data.ServerPool;
 import net.transferproxy.ispsender.database.IPInfoRecord;
 import net.transferproxy.ispsender.routing.RoutingTable;
 
+import tools.jackson.core.JacksonException;
+
 import java.io.IOException;
 import java.nio.file.*;
 import java.util.*;
@@ -53,7 +55,7 @@ public final class ConfigurationStore {
                     && (entry.getValue() == null || "".equals(entry.getValue()))) continue;
             values.put(entry.getKey(), entry.getValue());
         }
-        return commit(values);
+        return commit(values, false);
     }
 
     /**
@@ -63,10 +65,23 @@ public final class ConfigurationStore {
     @SuppressWarnings("unchecked")
     public synchronized Snapshot reload() throws IOException {
         ISPSenderConfiguration fromFile = ResourceUtil.readYaml(path, ISPSenderConfiguration.class);
-        return commit(ResourceUtil.getDefaultYamlMapper().convertValue(fromFile, Map.class));
+        return commit(ResourceUtil.getDefaultYamlMapper().convertValue(fromFile, Map.class), true);
     }
 
-    private Snapshot commit(Map<String, Object> values) throws IOException {
+    /**
+     * What to tell the admin about a failed save or reload. Only this plugin's own messages are
+     * shown: a YAML mapper message can quote the file, including the token and passwords.
+     */
+    public static String reason(Exception e) {
+        boolean own =
+                e instanceof IllegalArgumentException
+                        && !(e.getCause() instanceof JacksonException)
+                        && e.getMessage() != null;
+        return own ? e.getMessage() : e.getClass().getSimpleName();
+    }
+
+    private Snapshot commit(Map<String, Object> values, boolean checkAllRoutes)
+            throws IOException {
         ISPSenderConfiguration next =
                 ResourceUtil.getDefaultYamlMapper()
                         .convertValue(values, ISPSenderConfiguration.class);
@@ -79,9 +94,11 @@ public final class ConfigurationStore {
                 || !Objects.equals(next.getWebBind(), previous.getWebBind())
                 || !Objects.equals(next.getWebPassword(), previous.getWebPassword()))
             next.validatePanel();
-        validateRoutes(next);
+        // An old bad route is ignored and logged as at startup, so 'fallback on' still works.
+        boolean checkRoutes = checkAllRoutes || routesChanged(previous, next);
+        if (checkRoutes) validateRoutes(next);
         RoutingTable routing = RoutingTable.build(next);
-        if (routing.allServers().size() > 4096)
+        if (checkRoutes && routing.allServers().size() > 4096)
             throw new IllegalArgumentException("Maximum 4096 distinct servers");
         Snapshot snapshot = new Snapshot(next, routing);
         Files.createDirectories(path.toAbsolutePath().getParent());
@@ -102,6 +119,27 @@ public final class ConfigurationStore {
         }
         current = snapshot;
         return snapshot;
+    }
+
+    private static boolean routesChanged(ISPSenderConfiguration a, ISPSenderConfiguration b) {
+        return !rules(a.getAsnServers()).equals(rules(b.getAsnServers()))
+                || !rules(a.getCountryServers()).equals(rules(b.getCountryServers()))
+                || !pool(a.getDefaultServer()).equals(pool(b.getDefaultServer()))
+                || !pool(a.getFallbackServers()).equals(pool(b.getFallbackServers()));
+    }
+
+    private static Map<String, List<?>> rules(Map<String, Object> rules) {
+        Map<String, List<?>> result = new HashMap<>();
+        rules.forEach((key, servers) -> result.put(key, pool(servers)));
+        return result;
+    }
+
+    /** A pool may be written as one string or as a list; both mean the same. */
+    private static List<?> pool(Object servers) {
+        if (servers == null) return List.of();
+        return servers instanceof Collection<?> many
+                ? new ArrayList<>(many)
+                : List.of(servers);
     }
 
     private static void validateRoutes(ISPSenderConfiguration config) {

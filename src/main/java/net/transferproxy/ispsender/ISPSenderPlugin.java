@@ -106,7 +106,7 @@ public final class ISPSenderPlugin implements Plugin {
                         } catch (Exception e) {
                             LOGGER.error(
                                     "Reload failed; active configuration retained ({})",
-                                    e.getClass().getSimpleName());
+                                    ConfigurationStore.reason(e));
                         }
                     });
         } else
@@ -149,7 +149,7 @@ public final class ISPSenderPlugin implements Plugin {
             try {
                 settings.save(Map.of("fallback-enabled", args[0].equalsIgnoreCase("on")));
             } catch (Exception e) {
-                LOGGER.error("Cannot save fallback setting ({})", e.getClass().getSimpleName());
+                LOGGER.error("Cannot save fallback setting ({})", ConfigurationStore.reason(e));
                 return;
             }
         } else if (args.length > 1 || args.length == 1 && !args[0].equalsIgnoreCase("status")) {

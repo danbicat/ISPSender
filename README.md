@@ -106,7 +106,7 @@ fallback status
 ispsender reload
 ```
 
-`fallback on/off`는 즉시 적용하고 `config.yml`에도 저장합니다. `ispsender reload`는 수동으로 편집한 설정을 다시 읽습니다. 잘못된 설정은 적용하지 않습니다. 사용자 정의 터미널 구현을 쓰는 프록시는 기본 `BaseTerminalExecutor` 명령 등록 API를 지원해야 하며, 지원하지 않으면 웹패널이나 설정 파일을 사용하세요.
+`fallback on/off`는 즉시 적용하고 `config.yml`에도 저장합니다. 서버 주소나 규칙에 잘못된 항목이 남아 있어도 그 항목만 무시하고 동작합니다. `ispsender reload`는 수동으로 편집한 설정을 다시 읽습니다. 잘못된 설정은 적용하지 않고, 잘못된 항목을 콘솔에 표시합니다. 사용자 정의 터미널 구현을 쓰는 프록시는 기본 `BaseTerminalExecutor` 명령 등록 API를 지원해야 하며, 지원하지 않으면 웹패널이나 설정 파일을 사용하세요.
 
 ## 일일 DB 갱신
 

@@ -271,4 +271,67 @@ class ConfigurationTest {
         assertTrue(after.contains("discord-webhook-url"));
         assertEquals(9000, store.current().config().getWebPort());
     }
+
+    @Test
+    void anOldBadRouteDoesNotBlockUnrelatedSaves() throws Exception {
+        List<Map<String, Object>> broken =
+                List.of(
+                        Map.of("default-server", "kt2.example.com:255650"),
+                        Map.of("fallback-servers", List.of("[kr1.example.com]:25565")),
+                        Map.of("country-servers", Map.of("KR", List.of("kr1.example.com:0"))),
+                        Map.of("asn-servers", Map.of("KT", "kt1.example.com")));
+        for (int i = 0; i < broken.size(); i++) {
+            var values = new HashMap<String, Object>(broken.get(i));
+            values.putIfAbsent("default-server", List.of("good.example"));
+            values.put("fallback-enabled", false);
+            var config =
+                    ResourceUtil.getDefaultYamlMapper()
+                            .convertValue(values, ISPSenderConfiguration.class);
+            Path path = dir.resolve("config" + i + ".yml");
+            var store = new ConfigurationStore(path, config);
+            store.save(Map.of("fallback-enabled", true));
+            assertTrue(store.current().config().isFallbackEnabled(), values.toString());
+            assertTrue(
+                    ResourceUtil.readYaml(path, ISPSenderConfiguration.class).isFallbackEnabled());
+            // The same routes in the list form of the panel are still the same routes.
+            var sameRoutes = new HashMap<String, Object>(broken.get(i));
+            sameRoutes.computeIfPresent(
+                    "default-server", (key, value) -> value instanceof List ? value : List.of(value));
+            store.save(sameRoutes);
+            // Changing the routes, or reloading the file, still checks all of them.
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> store.save(Map.of("country-servers", Map.of("JP", "jp.example:70000"))));
+            assertThrows(IllegalArgumentException.class, store::reload);
+        }
+    }
+
+    @Test
+    void tooManyServersAlreadyInTheFileDoNotBlockUnrelatedSaves() throws Exception {
+        var config = new ISPSenderConfiguration();
+        List<String> many = new ArrayList<>();
+        for (int i = 0; i < 4097; i++) many.add("s" + i + ".example");
+        config.setDefaultServer(many);
+        var store = new ConfigurationStore(dir.resolve("config.yml"), config);
+        store.save(Map.of("fallback-enabled", false));
+        assertFalse(store.current().config().isFallbackEnabled());
+        many.add("one-more.example");
+        assertThrows(
+                IllegalArgumentException.class, () -> store.save(Map.of("default-server", many)));
+    }
+
+    @Test
+    void failureReasonsNameTheBadEntryButNeverQuoteTheFile() throws Exception {
+        Path path = dir.resolve("config.yml");
+        var store = new ConfigurationStore(path, new ISPSenderConfiguration());
+        Files.writeString(path, "default-server: 'kt2.example.com:255650'\n");
+        var badRoute = assertThrows(IllegalArgumentException.class, store::reload);
+        assertTrue(ConfigurationStore.reason(badRoute).contains("kt2.example.com:255650"));
+        for (String text :
+                List.of("token: [private-token\n", "web-port: private-token\n", "private-token\n")) {
+            Files.writeString(path, text);
+            var unreadable = assertThrows(Exception.class, store::reload);
+            assertFalse(ConfigurationStore.reason(unreadable).contains("private-token"), text);
+        }
+    }
 }

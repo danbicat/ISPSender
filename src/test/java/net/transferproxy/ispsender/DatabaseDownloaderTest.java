@@ -106,6 +106,31 @@ class DatabaseDownloaderTest {
                 new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1)
                         .lastIndexOf("\u00ab\u00cd\u00efMaxMind.com");
         java.util.Arrays.fill(bytes, 139 * 6 + 16, metadata, (byte) 0xFF);
+        String printed = failedLookup(bytes);
+        assertTrue(printed.contains("Failed to look up"), printed);
+        assertFalse(printed.contains("1.1.1.1"), printed);
+    }
+
+    @Test
+    void aRecordOfAnotherKindOfDatabaseDoesNotPrintThePlayersAddress() throws Exception {
+        byte[] bytes;
+        try (var input = getClass().getResourceAsStream("/mmdb/ipv4-24.mmdb")) {
+            bytes = input.readAllBytes();
+        }
+        // Replace the record of 1.1.1.1 with {"asn": 13335}: a number where a text is expected.
+        int record =
+                new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1)
+                        .indexOf("\u00e1\u0042ip\u00471.1.1.1");
+        assertTrue(record > 0);
+        byte[] other = {(byte) 0xE1, 0x43, 'a', 's', 'n', (byte) 0xC2, 0x34, 0x17};
+        System.arraycopy(other, 0, bytes, record, other.length);
+        String printed = failedLookup(bytes);
+        assertTrue(printed.contains("Failed to look up"), printed);
+        assertFalse(printed.contains("1.1.1.1"), printed);
+    }
+
+    /** What the console shows when the lookup of 1.1.1.1 fails in this database. */
+    private String failedLookup(byte[] bytes) throws Exception {
         Path damaged = Files.write(dir.resolve("damaged.mmdb"), bytes);
         var output = new java.io.ByteArrayOutputStream();
         var out = System.out;
@@ -120,7 +145,6 @@ class DatabaseDownloaderTest {
             System.setOut(out);
             System.setErr(err);
         }
-        assertTrue(output.toString().contains("Failed to look up"), output.toString());
-        assertFalse(output.toString().contains("1.1.1.1"), output.toString());
+        return output.toString();
     }
 }

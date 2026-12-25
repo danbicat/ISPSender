@@ -30,7 +30,7 @@ import java.util.regex.Pattern;
  * Finds the address a vanilla client uses for a Minecraft domain: {@code _minecraft._tcp.HOST} is
  * consulted only for port 25565 and for names, never for IP literals.
  *
- * <p>{@link #resolve(Server)} blocks on DNS, so it runs on probe threads only. Player threads call
+ * <p>{@link #resolve(Server)} blocks on DNS, so it runs on lookup threads only. Player threads call
  * {@link #cached(Server)}, which never does DNS.
  */
 public final class SrvResolver {
@@ -82,7 +82,7 @@ public final class SrvResolver {
                 && !host.matches("[0-9.]+");
     }
 
-    /** Blocking. Call from probe threads only. */
+    /** Blocking. Call from lookup threads only. */
     public Server resolve(final Server configured) {
         if (!eligible(configured)) {
             return configured;

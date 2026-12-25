@@ -2,6 +2,7 @@ package net.transferproxy.ispsender.health;
 
 import net.transferproxy.ispsender.data.Server;
 import net.transferproxy.ispsender.dns.SrvResolver;
+import net.transferproxy.ispsender.web.IpLiteral;
 
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
@@ -13,6 +14,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.ConnectException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
@@ -63,6 +65,9 @@ public final class HealthMonitor implements AutoCloseable {
             String reason,
             int failures) {}
 
+    /** Where a server was found by its last name lookup. */
+    private record Location(Server target, InetSocketAddress address) {}
+
     private final Supplier<Set<Server>> targets;
     private final IntSupplier timeout;
     private final Supplier<Mode> mode;
@@ -70,18 +75,14 @@ public final class HealthMonitor implements AutoCloseable {
     private final SrvResolver resolver;
     private final Listener listener;
     private final ConcurrentMap<Server, Status> states = new ConcurrentHashMap<>();
+    private final Map<Server, Location> locations = new ConcurrentHashMap<>();
     private final Set<Server> pending = ConcurrentHashMap.newKeySet();
+    private final Set<String> pendingNames = ConcurrentHashMap.newKeySet();
     private final ScheduledExecutorService timer =
             Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "ISPSender-HealthTimer"));
-    private final ExecutorService probes =
-            new ThreadPoolExecutor(
-                    4,
-                    4,
-                    0,
-                    TimeUnit.SECONDS,
-                    new ArrayBlockingQueue<>(4096),
-                    r -> daemon(r, "ISPSender-Probe"),
-                    new ThreadPoolExecutor.AbortPolicy());
+    private final ExecutorService probes = pool("ISPSender-Probe");
+    // Name lookups can block for a long time, so they never use the probe threads.
+    private final ExecutorService lookups = pool("ISPSender-Dns");
 
     public HealthMonitor(Supplier<Set<Server>> targets, IntSupplier timeout) {
         this(targets, timeout, () -> Mode.TCP, () -> 1, new SrvResolver(), Listener.NONE);
@@ -110,24 +111,51 @@ public final class HealthMonitor implements AutoCloseable {
         Set<Server> current = targets.get();
         states.keySet().retainAll(current);
         resolver.retain(current);
+        locations.keySet().retainAll(current);
+        Map<String, List<Server>> named = new HashMap<>();
         for (Server server : current) {
-            if (!pending.add(server)) continue;
-            try {
-                probes.execute(
-                        () -> {
-                            try {
-                                check(server);
-                            } catch (RuntimeException e) {
-                                LOGGER.warn(
-                                        "Health check failed unexpectedly ({})",
-                                        e.getClass().getSimpleName());
-                            } finally {
-                                pending.remove(server);
-                            }
-                        });
-            } catch (RejectedExecutionException e) {
-                pending.remove(server);
+            InetAddress literal = IpLiteral.parse(server.host());
+            if (literal != null) {
+                check(server, new Location(server, new InetSocketAddress(literal, server.port())));
+            } else {
+                named.computeIfAbsent(
+                                server.host().toLowerCase(Locale.ROOT), name -> new ArrayList<>())
+                        .add(server);
             }
+        }
+        named.forEach(
+                (name, servers) -> {
+                    if (run(lookups, pendingNames, name, () -> servers.forEach(this::locate)))
+                        return;
+                    // An earlier lookup is still waiting or running: use the last known address.
+                    for (Server server : servers) {
+                        Location known = locations.get(server);
+                        if (known != null) check(server, known);
+                    }
+                });
+    }
+
+    /** Runs the task unless one with the same key is pending. Returns whether it was accepted. */
+    private static <T> boolean run(
+            ExecutorService executor, Set<T> pending, T key, Runnable task) {
+        if (!pending.add(key)) return false;
+        try {
+            executor.execute(
+                    () -> {
+                        try {
+                            task.run();
+                        } catch (RuntimeException e) {
+                            LOGGER.warn(
+                                    "Health check failed unexpectedly ({})",
+                                    e.getClass().getSimpleName());
+                        } finally {
+                            pending.remove(key);
+                        }
+                    });
+            return true;
+        } catch (RejectedExecutionException e) {
+            pending.remove(key);
+            return false;
         }
     }
 
@@ -182,10 +210,18 @@ public final class HealthMonitor implements AutoCloseable {
      * status request and checks the start of the reply.
      */
     public static Status probe(Server target, int timeoutMillis, Mode mode) {
+        return probe(
+                target,
+                new InetSocketAddress(target.host(), target.port()),
+                timeoutMillis,
+                mode);
+    }
+
+    private static Status probe(
+            Server target, InetSocketAddress address, int timeoutMillis, Mode mode) {
         long start = System.nanoTime();
         String reason = null;
         try (Socket socket = new Socket()) {
-            InetSocketAddress address = new InetSocketAddress(target.host(), target.port());
             if (address.isUnresolved()) {
                 reason = DNS;
             } else {
@@ -216,10 +252,25 @@ public final class HealthMonitor implements AutoCloseable {
                 0);
     }
 
-    private void check(Server configured) {
+    /** Blocks on DNS, then probes the address that was found, or records the DNS failure. */
+    private void locate(Server configured) {
         Server target = resolver.resolve(configured);
-        Status probed = probe(target, timeout.getAsInt(), mode.get());
-        record(configured, target, !target.equals(configured), probed);
+        Location found =
+                new Location(target, new InetSocketAddress(target.host(), target.port()));
+        if (found.address().isUnresolved()) locations.remove(configured);
+        else locations.put(configured, found);
+        check(configured, found);
+    }
+
+    private void check(Server configured, Location at) {
+        run(
+                probes,
+                pending,
+                configured,
+                () -> {
+                    Status probed = probe(at.target(), at.address(), timeout.getAsInt(), mode.get());
+                    record(configured, at.target(), !at.target().equals(configured), probed);
+                });
     }
 
     /** Applies the soft-failure rule and reports a flip of a server that was known alive or dead. */
@@ -360,6 +411,17 @@ public final class HealthMonitor implements AutoCloseable {
         out.write(payload);
     }
 
+    private static ExecutorService pool(String name) {
+        return new ThreadPoolExecutor(
+                4,
+                4,
+                0,
+                TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(4096),
+                r -> daemon(r, name),
+                new ThreadPoolExecutor.AbortPolicy());
+    }
+
     private static Thread daemon(Runnable runnable, String name) {
         Thread thread = new Thread(runnable, name);
         thread.setDaemon(true);
@@ -369,6 +431,7 @@ public final class HealthMonitor implements AutoCloseable {
     @Override
     public void close() {
         timer.shutdownNow();
+        lookups.shutdownNow();
         probes.shutdownNow();
         states.clear();
     }

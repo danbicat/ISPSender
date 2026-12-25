@@ -11,9 +11,17 @@ import org.junit.jupiter.api.Test;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 class HealthMonitorTest {
@@ -177,6 +185,112 @@ class HealthMonitorTest {
             refreshUntil(monitor, () -> events.size() == 2);
             assertEquals(List.of("true:null", "false:REFUSED"), events);
         }
+    }
+
+    @Test
+    void slowNameLookupsDoNotHoldUpOtherServers() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean slow = new AtomicBoolean();
+        AtomicLong now = new AtomicLong();
+        Map<String, AtomicInteger> running = new ConcurrentHashMap<>();
+        AtomicInteger mostPerName = new AtomicInteger();
+        Set<Server> servers = new HashSet<>();
+        for (int i = 0; i < 12; i++) servers.add(new Server("slow" + i + ".test", 25565));
+        try (ServerSocket listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            Server literal = new Server("127.0.0.1", listener.getLocalPort());
+            Server known = new Server("known.test", 25565);
+            servers.add(literal);
+            servers.add(known);
+            var resolver =
+                    new SrvResolver(
+                            name -> {
+                                var count =
+                                        running.computeIfAbsent(name, key -> new AtomicInteger());
+                                mostPerName.accumulateAndGet(count.incrementAndGet(), Math::max);
+                                try {
+                                    if (slow.get()) release.await();
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                } finally {
+                                    count.decrementAndGet();
+                                }
+                                return name.endsWith(".known.test")
+                                        ? List.of(
+                                                new SrvResolver.Record(
+                                                        0, 0, literal.port(), "localhost."))
+                                        : List.of();
+                            },
+                            now::get);
+            try (var monitor =
+                    new HealthMonitor(
+                            () -> servers,
+                            () -> 500,
+                            () -> HealthMonitor.Mode.TCP,
+                            () -> 1,
+                            resolver,
+                            HealthMonitor.Listener.NONE)) {
+                refreshUntil(monitor, () -> monitor.isAlive(literal) && monitor.isAlive(known));
+                // DNS stops answering once the cached SRV answers have expired.
+                slow.set(true);
+                now.addAndGet(120_000);
+                monitor.refresh();
+                Thread.sleep(200);
+                long outage = System.currentTimeMillis();
+                refreshUntil(
+                        monitor,
+                        () ->
+                                checkedAt(monitor, literal) > outage + 300
+                                        && checkedAt(monitor, known) > outage + 300);
+                assertTrue(monitor.isAlive(literal));
+                assertTrue(monitor.isAlive(known));
+                assertEquals(1, mostPerName.get());
+                // Lookups work again: every server is checked as before.
+                release.countDown();
+                refreshUntil(
+                        monitor,
+                        () ->
+                                monitor.snapshot().stream()
+                                        .allMatch(status -> status.checkedAt() > outage + 300));
+            }
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void aNameThatNoLongerResolvesFailsEvenThoughItsOldAddressAnswers() throws Exception {
+        AtomicReference<String> srvTarget = new AtomicReference<>("localhost.");
+        AtomicLong now = new AtomicLong();
+        Server configured = new Server("moved.test", 25565);
+        try (ServerSocket listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            int port = listener.getLocalPort();
+            var resolver =
+                    new SrvResolver(
+                            name -> List.of(new SrvResolver.Record(0, 0, port, srvTarget.get())),
+                            now::get);
+            try (var monitor =
+                    new HealthMonitor(
+                            () -> Set.of(configured),
+                            () -> 500,
+                            () -> HealthMonitor.Mode.TCP,
+                            () -> 2,
+                            resolver,
+                            HealthMonitor.Listener.NONE)) {
+                refreshUntil(monitor, () -> monitor.isAlive(configured));
+                srvTarget.set("no-such-host.invalid.");
+                now.addAndGet(120_000);
+                refreshUntil(monitor, () -> !monitor.isAlive(configured));
+                assertEquals(HealthMonitor.DNS, monitor.snapshot().get(0).reason());
+            }
+        }
+    }
+
+    private static long checkedAt(HealthMonitor monitor, Server server) {
+        return monitor.snapshot().stream()
+                .filter(status -> status.server().equals(server.toString()))
+                .findFirst()
+                .orElseThrow()
+                .checkedAt();
     }
 
     /** Refreshes until the condition holds, since each refresh probes asynchronously. */

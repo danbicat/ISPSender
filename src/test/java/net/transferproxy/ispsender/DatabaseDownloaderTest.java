@@ -94,4 +94,33 @@ class DatabaseDownloaderTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void aFailedLookupDoesNotPrintThePlayersAddress() throws Exception {
+        byte[] bytes;
+        try (var input = getClass().getResourceAsStream("/mmdb/ipv4-24.mmdb")) {
+            bytes = input.readAllBytes();
+        }
+        // Damage the records between the search tree (139 nodes) and the metadata.
+        int metadata =
+                new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1)
+                        .lastIndexOf("\u00ab\u00cd\u00efMaxMind.com");
+        java.util.Arrays.fill(bytes, 139 * 6 + 16, metadata, (byte) 0xFF);
+        Path damaged = Files.write(dir.resolve("damaged.mmdb"), bytes);
+        var output = new java.io.ByteArrayOutputStream();
+        var out = System.out;
+        var err = System.err;
+        try (var database = new IPInfoDatabase()) {
+            assertTrue(database.loadFrom(damaged));
+            var stream = new java.io.PrintStream(output, true);
+            System.setOut(stream);
+            System.setErr(stream);
+            assertNull(database.lookup(InetAddress.getByName("1.1.1.1")));
+        } finally {
+            System.setOut(out);
+            System.setErr(err);
+        }
+        assertTrue(output.toString().contains("Failed to look up"), output.toString());
+        assertFalse(output.toString().contains("1.1.1.1"), output.toString());
+    }
 }

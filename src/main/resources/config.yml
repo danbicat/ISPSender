@@ -25,6 +25,8 @@ health-check-mode: "minecraft"
 health-check-timeout-millis: 2000
 # A server leaves the pools after this many consecutive failed checks (1-10).
 health-failure-threshold: 2
+# false hides player names and addresses from this plugin's console lines. Refused players are
+# then only counted, at most once a minute.
 log-lookups: true
 # JSONL connection logs are always recorded independently of console logging.
 connection-log-retention-days: 30

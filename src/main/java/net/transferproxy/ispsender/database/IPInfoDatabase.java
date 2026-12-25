@@ -93,7 +93,8 @@ public final class IPInfoDatabase implements Closeable {
         try {
             return currentReader.get(address, IPInfoRecord.class);
         } catch (final Exception e) {
-            LOGGER.warn("Failed to look up '{}'", address.getHostAddress(), e);
+            // Without the address: log-lookups may be off.
+            LOGGER.warn("Failed to look up a player address", e);
             return null;
         }
     }

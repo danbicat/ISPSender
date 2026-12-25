@@ -440,6 +440,76 @@ class WebPanelTest {
     }
 
     @Test
+    void aSaveFromAnOutdatedPageIsRefusedAndChangesNothing() throws Exception {
+        int port;
+        try (ServerSocket socket = new ServerSocket(0)) {
+            port = socket.getLocalPort();
+        }
+        var c = new ISPSenderConfiguration();
+        c.setWebPort(port);
+        c.setWebEnabled(true);
+        c.setWebPassword("test-password-12345");
+        var store = new ConfigurationStore(dir.resolve("config.yml"), c);
+        try (var db = new IPInfoDatabase();
+                var health = new HealthMonitor(Set::of, () -> 200);
+                var logs = new ConnectionLogs(dir.resolve("logs"), () -> ZoneOffset.UTC, () -> 30);
+                var updater =
+                        new DailyDatabaseUpdater(
+                                dir.resolve("db"),
+                                Clock.systemUTC(),
+                                () -> ZoneOffset.UTC,
+                                () -> false);
+                var panel = new WebPanel(store, health, db, updater, logs, () -> {})) {
+            panel.start();
+            String base = "http://127.0.0.1:" + port;
+            HttpClient client = HttpClient.newBuilder().cookieHandler(new CookieManager()).build();
+            String login = "{\"password\":\"test-password-12345\"}";
+            String csrf =
+                    json(send(client, base, "/api/login", "POST", login, null))
+                            .get("csrf")
+                            .getAsString();
+            long opened =
+                    json(send(client, base, "/api/state", "GET", null, null))
+                            .get("revision")
+                            .getAsLong();
+            // Meanwhile somebody types 'fallback off' in the console.
+            store.save(java.util.Map.of("fallback-enabled", false));
+            String stale =
+                    "{\"revision\":" + opened + ",\"connection-log-retention-days\":7}";
+            var refused = send(client, base, "/api/config", "PUT", stale, csrf);
+            assertEquals(409, refused.statusCode(), refused.body());
+            assertEquals(
+                    "다른 곳에서 설정이 먼저 변경되어 저장하지 않았습니다.",
+                    json(refused).get("error").getAsString());
+            assertEquals(30, store.current().config().getConnectionLogRetentionDays());
+            assertFalse(store.current().config().isFallbackEnabled());
+
+            // The fallback switch and older scripts send no revision and always work.
+            String fallbackOn = "{\"fallback-enabled\":true}";
+            var forced = send(client, base, "/api/config", "PUT", fallbackOn, csrf);
+            assertEquals(200, forced.statusCode(), forced.body());
+            assertTrue(store.current().config().isFallbackEnabled());
+
+            long current = json(forced).get("revision").getAsLong();
+            assertEquals(
+                    current,
+                    json(send(client, base, "/api/state", "GET", null, null))
+                            .get("revision")
+                            .getAsLong());
+            String fresh =
+                    "{\"revision\":" + current + ",\"connection-log-retention-days\":7}";
+            var saved = send(client, base, "/api/config", "PUT", fresh, csrf);
+            assertEquals(200, saved.statusCode(), saved.body());
+            assertEquals(7, store.current().config().getConnectionLogRetentionDays());
+            assertTrue(store.current().config().isFallbackEnabled());
+            assertEquals(
+                    400,
+                    send(client, base, "/api/config", "PUT", "{\"revision\":\"x\"}", csrf)
+                            .statusCode());
+        }
+    }
+
+    @Test
     void addressChecksRunTwoAtATimeAndAnswerTheThirdWith429() throws Exception {
         // Accepts TCP through the backlog but never answers, so each check waits for its timeout.
         ServerSocket silent = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());

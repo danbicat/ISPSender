@@ -220,6 +220,9 @@ public final class WebPanel implements AutoCloseable {
             if (path.equals("/api/state") && method.equals("GET")) {
                 Map<String, Object> state = new LinkedHashMap<>();
                 state.put("csrf", session.csrf());
+                // Read before the values: a save in between then only causes a needless conflict,
+                // never an overwrite.
+                state.put("revision", store.current().revision());
                 state.put("config", store.values(true));
                 state.put("servers", health.snapshot());
                 state.put("databaseLoaded", database.isLoaded());
@@ -242,6 +245,10 @@ public final class WebPanel implements AutoCloseable {
                 respond(exchange, 200, state);
             } else if (path.equals("/api/config") && method.equals("PUT")) {
                 Map<String, Object> changes = body(exchange);
+                // Optional: scripts and the fallback switch save without one.
+                Object revision = changes.remove("revision");
+                if (revision != null && !(revision instanceof Integer || revision instanceof Long))
+                    throw new IllegalArgumentException("revision must be a whole number");
                 // Say what is wrong without echoing the URL itself.
                 if (changes.get("discord-webhook-url") instanceof String webhook
                         && !webhook.isBlank()
@@ -267,9 +274,30 @@ public final class WebPanel implements AutoCloseable {
                 // A new address must work after the restart, or the panel locks itself out.
                 if (changes.get("web-bind") instanceof String bind
                         && !bind.equals(store.current().config().getWebBind())) validateBind(bind);
-                store.save(changes);
+                ConfigurationStore.Snapshot saved;
+                try {
+                    saved =
+                            store.save(
+                                    changes,
+                                    revision == null ? null : ((Number) revision).longValue());
+                } catch (ConfigurationStore.ConflictException e) {
+                    respond(
+                            exchange,
+                            409,
+                            Map.of("error", "다른 곳에서 설정이 먼저 변경되어 저장하지 않았습니다."));
+                    return;
+                }
                 onSave.run();
-                respond(exchange, 200, Map.of("saved", true, "restartRequired", restartRequired()));
+                respond(
+                        exchange,
+                        200,
+                        Map.of(
+                                "saved",
+                                true,
+                                "restartRequired",
+                                restartRequired(),
+                                "revision",
+                                saved.revision()));
             } else if (path.equals("/api/logout") && method.equals("POST")) {
                 sessions.remove(id);
                 exchange.getResponseHeaders()

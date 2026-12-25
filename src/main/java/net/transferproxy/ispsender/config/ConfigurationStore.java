@@ -6,6 +6,7 @@ import net.transferproxy.ispsender.data.ServerPool;
 import net.transferproxy.ispsender.database.IPInfoRecord;
 import net.transferproxy.ispsender.routing.RoutingTable;
 
+import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -25,8 +26,19 @@ public final class ConfigurationStore {
     private static final DateTimeFormatter BACKUP_TIME =
             DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS");
 
+    /** The revision grows by one with every save and reload. */
     public record Snapshot(
-            ISPSenderConfiguration config, RoutingTable routing, Component noServerMessage) {}
+            ISPSenderConfiguration config,
+            RoutingTable routing,
+            Component noServerMessage,
+            long revision) {}
+
+    /** The settings changed after the revision a save was based on. */
+    public static final class ConflictException extends RuntimeException {
+        private ConflictException() {
+            super("The settings were changed in the meantime");
+        }
+    }
 
     private final Path path;
     private volatile Snapshot current;
@@ -37,7 +49,7 @@ public final class ConfigurationStore {
         this.path = path;
         // The panel validates its own settings when it starts.
         config.validateCore();
-        current = new Snapshot(config, RoutingTable.build(config), startupMessage(config));
+        current = new Snapshot(config, RoutingTable.build(config), startupMessage(config), 1);
         try {
             lastSeen = contents();
         } catch (IOException e) {
@@ -63,7 +75,17 @@ public final class ConfigurationStore {
         return values;
     }
 
-    public synchronized Snapshot save(Map<String, Object> changes) throws IOException {
+    public Snapshot save(Map<String, Object> changes) throws IOException {
+        return save(changes, null);
+    }
+
+    /**
+     * Saves the changes. With a revision, a {@link ConflictException} is thrown when the settings
+     * are no longer the ones of that revision.
+     */
+    public synchronized Snapshot save(Map<String, Object> changes, @Nullable Long revision)
+            throws IOException {
+        if (revision != null && revision != current.revision()) throw new ConflictException();
         Map<String, Object> values = values(false);
         for (var entry : changes.entrySet()) {
             if (!values.containsKey(entry.getKey()))
@@ -132,7 +154,7 @@ public final class ConfigurationStore {
         RoutingTable routing = RoutingTable.build(next);
         if (checkRoutes && routing.allServers().size() > 4096)
             throw new IllegalArgumentException("Maximum 4096 distinct servers");
-        Snapshot snapshot = new Snapshot(next, routing, message);
+        Snapshot snapshot = new Snapshot(next, routing, message, current.revision() + 1);
         Files.createDirectories(path.toAbsolutePath().getParent());
         Path temp = Files.createTempFile(path.toAbsolutePath().getParent(), "config-", ".tmp");
         try {

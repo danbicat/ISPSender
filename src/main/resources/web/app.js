@@ -34,9 +34,13 @@ const REASON_TEXT = {
 
 const SAVED_MESSAGE = '저장했습니다. 변경 사항이 적용되었습니다.';
 const SAVED_RESTART_MESSAGE = '설정을 저장했습니다. 일부 변경은 재시작 후 적용됩니다.';
+const CONFLICT_MESSAGE =
+  '다른 곳에서 설정이 먼저 변경되어 저장하지 않았습니다. 최신 설정을 불러왔으니 다시 수정하세요.';
 
 let state = null;
 let csrf = '';
+let rendered = { settings: {}, routing: {} }; // form contents as last rendered
+let renderedRevision; // settings revision the forms were rendered from
 let page = 'overview';
 let logOffset = 0;
 let logRequest = 0;
@@ -136,7 +140,7 @@ async function api(path, options = {}) {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     if (response.status === 401 && path !== '/api/login') showLogin();
-    throw new Error(data.error || '요청에 실패했습니다.');
+    throw Object.assign(new Error(data.error || '요청에 실패했습니다.'), { status: response.status });
   }
   return data;
 }
@@ -202,8 +206,16 @@ async function saveConfig(values) {
   return api('/api/config', { method: 'PUT', body: JSON.stringify(values) });
 }
 
+/** Saves the changed values of a form. If the form is outdated, reloads it instead. */
 async function saveAndReload(values) {
-  const result = await saveConfig(values);
+  let result;
+  try {
+    result = await saveConfig({ ...values, revision: renderedRevision });
+  } catch (error) {
+    if (error.status !== 409) throw error;
+    await refresh(true);
+    throw new Error(CONFLICT_MESSAGE);
+  }
   await refresh(true);
   notify(result.restartRequired ? SAVED_RESTART_MESSAGE : SAVED_MESSAGE);
 }
@@ -511,6 +523,8 @@ function renderConfig() {
   $('fallback-servers').value = poolText(config['fallback-servers']);
   renderRules(config);
   $('settings-fields').replaceChildren(...SETTING_GROUPS.map((group) => settingGroup(group, config)));
+  rendered = { settings: settingsFields(), routing: routingFields() };
+  renderedRevision = state.revision;
 }
 
 function renderRules(config) {
@@ -1058,9 +1072,41 @@ function readField(input) {
   return input.value;
 }
 
+function settingsFields() {
+  const values = {};
+  for (const input of $('settings-fields').querySelectorAll('[name]')) {
+    values[input.name] = readField(input);
+  }
+  return values;
+}
+
+/** The routing form by setting key, as text that is only used to notice changes. */
+function routingFields() {
+  const rules = { asn: [], country: [] };
+  for (const row of $('rules').querySelectorAll('.rule')) {
+    rules[row.querySelector('.rule-type').value].push([
+      row.querySelector('.rule-key').value,
+      row.querySelector('.rule-servers').value,
+    ]);
+  }
+  return {
+    'asn-servers': JSON.stringify(rules.asn),
+    'country-servers': JSON.stringify(rules.country),
+    'default-server': $('default-servers').value,
+    'fallback-servers': $('fallback-servers').value,
+  };
+}
+
+/** Keeps the values whose field differs from the rendered form. */
+function onlyChanged(values, before, now) {
+  return Object.fromEntries(Object.entries(values).filter(([key]) => before[key] !== now[key]));
+}
+
 function syncFallbackField() {
   const field = $('field-fallback-enabled');
-  if (field) field.checked = fallbackOn();
+  if (!field) return;
+  field.checked = fallbackOn();
+  rendered.settings['fallback-enabled'] = field.checked;
 }
 
 /* ---------- Event wiring ---------- */
@@ -1116,6 +1162,8 @@ $('fallback-toggle').addEventListener('change', async (event) => {
     notify(error.message, true);
   }
   if (result) {
+    // The forms stay current if this switch was the only change since they were rendered.
+    if (result.revision === renderedRevision + 1) renderedRevision = result.revision;
     try {
       notify(result.restartRequired ? SAVED_RESTART_MESSAGE : SAVED_MESSAGE);
       await refresh(false);
@@ -1137,12 +1185,12 @@ $('add-rule').addEventListener('click', () => {
 $('routing-form').addEventListener('submit', (event) => {
   event.preventDefault();
   withBusy(event.submitter, async () => {
-    const rules = collectRules();
-    await saveAndReload({
-      ...rules,
+    const values = {
+      ...collectRules(),
       'default-server': poolValue($('default-servers').value),
       'fallback-servers': poolValue($('fallback-servers').value),
-    });
+    };
+    await saveAndReload(onlyChanged(values, rendered.routing, routingFields()));
   });
 });
 
@@ -1187,11 +1235,8 @@ $('simulate-form').addEventListener('submit', (event) => {
 $('settings-form').addEventListener('submit', (event) => {
   event.preventDefault();
   withBusy(event.submitter, async () => {
-    const values = {};
-    for (const input of $('settings-fields').querySelectorAll('[name]')) {
-      values[input.name] = readField(input);
-    }
-    await saveAndReload(values);
+    const values = settingsFields();
+    await saveAndReload(onlyChanged(values, rendered.settings, values));
   });
 });
 

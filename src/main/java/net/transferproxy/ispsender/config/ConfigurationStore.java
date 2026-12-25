@@ -5,24 +5,42 @@ import net.transferproxy.ispsender.data.ServerPool;
 import net.transferproxy.ispsender.database.IPInfoRecord;
 import net.transferproxy.ispsender.routing.RoutingTable;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import tools.jackson.core.JacksonException;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 /** Validates before atomically persisting and publishing a complete settings snapshot. */
 public final class ConfigurationStore {
+    private static final Logger LOGGER = LoggerFactory.getLogger(ConfigurationStore.class);
+    private static final int MANUAL_BACKUPS = 5;
+    private static final DateTimeFormatter BACKUP_TIME =
+            DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS");
+
     public record Snapshot(ISPSenderConfiguration config, RoutingTable routing) {}
 
     private final Path path;
     private volatile Snapshot current;
+    // The file as last read or written here. Anything else on disk is an edit not reloaded yet.
+    private byte[] lastSeen;
 
     public ConfigurationStore(Path path, ISPSenderConfiguration config) {
         this.path = path;
         // The panel validates its own settings when it starts.
         config.validateCore();
         current = new Snapshot(config, RoutingTable.build(config));
+        try {
+            lastSeen = contents();
+        } catch (IOException e) {
+            LOGGER.warn("Cannot read config.yml ({})", e.getClass().getSimpleName());
+        }
     }
 
     public Snapshot current() {
@@ -55,7 +73,7 @@ public final class ConfigurationStore {
                     && (entry.getValue() == null || "".equals(entry.getValue()))) continue;
             values.put(entry.getKey(), entry.getValue());
         }
-        return commit(values, false);
+        return commit(values, false, lastSeen);
     }
 
     /**
@@ -64,8 +82,10 @@ public final class ConfigurationStore {
      */
     @SuppressWarnings("unchecked")
     public synchronized Snapshot reload() throws IOException {
+        byte[] read = contents();
         ISPSenderConfiguration fromFile = ResourceUtil.readYaml(path, ISPSenderConfiguration.class);
-        return commit(ResourceUtil.getDefaultYamlMapper().convertValue(fromFile, Map.class), true);
+        return commit(
+                ResourceUtil.getDefaultYamlMapper().convertValue(fromFile, Map.class), true, read);
     }
 
     /**
@@ -80,7 +100,8 @@ public final class ConfigurationStore {
         return own ? e.getMessage() : e.getClass().getSimpleName();
     }
 
-    private Snapshot commit(Map<String, Object> values, boolean checkAllRoutes)
+    /** Replaces the file. When it isn't {@code expected}, a copy of it is kept first. */
+    private Snapshot commit(Map<String, Object> values, boolean checkAllRoutes, byte[] expected)
             throws IOException {
         ISPSenderConfiguration next =
                 ResourceUtil.getDefaultYamlMapper()
@@ -104,7 +125,12 @@ public final class ConfigurationStore {
         Files.createDirectories(path.toAbsolutePath().getParent());
         Path temp = Files.createTempFile(path.toAbsolutePath().getParent(), "config-", ".tmp");
         try {
-            Files.writeString(temp, ResourceUtil.getDefaultYamlMapper().writeValueAsString(next));
+            byte[] written =
+                    ResourceUtil.getDefaultYamlMapper()
+                            .writeValueAsString(next)
+                            .getBytes(StandardCharsets.UTF_8);
+            Files.write(temp, written);
+            keepManualEdit(expected);
             try {
                 Files.move(
                         temp,
@@ -114,11 +140,71 @@ public final class ConfigurationStore {
             } catch (AtomicMoveNotSupportedException e) {
                 Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING);
             }
+            lastSeen = written;
         } finally {
             Files.deleteIfExists(temp);
         }
         current = snapshot;
         return snapshot;
+    }
+
+    private byte[] contents() throws IOException {
+        return Files.isRegularFile(path) ? Files.readAllBytes(path) : null;
+    }
+
+    /** Never stops the save: 'fallback on' is an emergency command. */
+    private void keepManualEdit(byte[] expected) {
+        try {
+            byte[] onDisk = contents();
+            if (onDisk == null || Arrays.equals(onDisk, expected)) return;
+            Path backup = backUp(onDisk);
+            LOGGER.warn(
+                    "config.yml had manual edits that were not reloaded, and this save replaced"
+                            + " them. The edited file was kept as {}",
+                    backup.getFileName());
+            deleteOldBackups(backup);
+        } catch (IOException e) {
+            LOGGER.warn(
+                    "Cannot keep a copy of the manual edits in config.yml ({})",
+                    e.getClass().getSimpleName());
+        }
+    }
+
+    /** The copy holds the token and passwords, so like config.yml it starts as an owner-only file. */
+    private Path backUp(byte[] content) throws IOException {
+        Path temp = Files.createTempFile(path.toAbsolutePath().getParent(), "config-", ".tmp");
+        try {
+            Files.write(temp, content);
+            for (LocalDateTime time = LocalDateTime.now(); ; time = time.plusNanos(1_000_000)) {
+                String name = path.getFileName() + ".manual-" + BACKUP_TIME.format(time) + ".bak";
+                try {
+                    return Files.move(temp, temp.resolveSibling(name));
+                } catch (FileAlreadyExistsException ignored) {
+                    /* Two copies in one millisecond: take the next name. */
+                }
+            }
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    private void deleteOldBackups(Path newest) throws IOException {
+        String prefix = path.getFileName() + ".manual-";
+        try (var files = Files.list(newest.getParent())) {
+            List<Path> old =
+                    files.filter(file -> !file.equals(newest))
+                            .filter(
+                                    file -> {
+                                        String name = file.getFileName().toString();
+                                        return name.startsWith(prefix)
+                                                && name.substring(prefix.length())
+                                                        .matches("\\d{8}-\\d{6}-\\d{3}\\.bak");
+                                    })
+                            .sorted(Comparator.comparing(Path::toString).reversed())
+                            .skip(MANUAL_BACKUPS - 1)
+                            .toList();
+            for (Path file : old) Files.deleteIfExists(file);
+        }
     }
 
     private static boolean routesChanged(ISPSenderConfiguration a, ISPSenderConfiguration b) {

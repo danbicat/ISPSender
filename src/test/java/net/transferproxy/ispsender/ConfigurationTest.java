@@ -334,4 +334,75 @@ class ConfigurationTest {
             assertFalse(ConfigurationStore.reason(unreadable).contains("private-token"), text);
         }
     }
+
+    private List<Path> backups() throws Exception {
+        try (var files = Files.list(dir)) {
+            return files.filter(f -> f.getFileName().toString().endsWith(".bak")).sorted().toList();
+        }
+    }
+
+    @Test
+    void aSaveKeepsACopyOfHandEditsThatWereNotReloaded() throws Exception {
+        Path path = dir.resolve("config.yml");
+        Files.writeString(path, "# note\ndefault-server: old.example.com\ntoken: private-token\n");
+        var store =
+                new ConfigurationStore(
+                        path, ResourceUtil.readYaml(path, ISPSenderConfiguration.class));
+        // Ordinary saves of a file nobody touched leave no copies.
+        store.save(Map.of("fallback-enabled", false));
+        store.save(Map.of("fallback-enabled", true));
+        assertEquals(List.of(), backups());
+
+        String edited = Files.readString(path).replace("old.example.com", "new.example.com");
+        Files.writeString(path, edited);
+        store.save(Map.of("fallback-enabled", false));
+        // The active settings win, and the edit is in the copy.
+        assertFalse(store.current().config().isFallbackEnabled());
+        assertFalse(Files.readString(path).contains("new.example.com"));
+        assertEquals(1, backups().size());
+        Path backup = backups().get(0);
+        assertTrue(backup.getFileName().toString().matches("config\\.yml\\.manual-[0-9-]+\\.bak"));
+        assertEquals(edited, Files.readString(backup));
+        if (Files.getFileStore(dir).supportsFileAttributeView("posix"))
+            assertEquals(
+                    "rw-------",
+                    java.nio.file.attribute.PosixFilePermissions.toString(
+                            Files.getPosixFilePermissions(backup)));
+        store.save(Map.of("fallback-enabled", true));
+        assertEquals(1, backups().size());
+    }
+
+    @Test
+    void reloadedEditsNeedNoCopyButRejectedOnesDo() throws Exception {
+        Path path = dir.resolve("config.yml");
+        var store = new ConfigurationStore(path, new ISPSenderConfiguration());
+        Files.writeString(path, "default-server: new.example.com\n");
+        store.reload();
+        store.save(Map.of("fallback-enabled", false));
+        assertEquals(List.of(), backups());
+        String rejected = "default-server: new.example.com:70000\n";
+        Files.writeString(path, rejected);
+        assertThrows(IllegalArgumentException.class, store::reload);
+        store.save(Map.of("fallback-enabled", true));
+        assertEquals(1, backups().size());
+        assertEquals(rejected, Files.readString(backups().get(0)));
+    }
+
+    @Test
+    void onlyTheFiveNewestCopiesAreKept() throws Exception {
+        Path path = dir.resolve("config.yml");
+        Path unrelated = dir.resolve("config.yml.my-own.bak");
+        Files.writeString(unrelated, "mine");
+        var store = new ConfigurationStore(path, new ISPSenderConfiguration());
+        for (int i = 0; i < 8; i++) {
+            Files.writeString(path, "default-server: edit" + i + ".example\n");
+            store.save(Map.of("fallback-enabled", i % 2 == 0));
+        }
+        assertTrue(Files.exists(unrelated));
+        var copies = new ArrayList<>(backups());
+        copies.remove(unrelated);
+        assertEquals(5, copies.size());
+        for (int i = 0; i < 5; i++)
+            assertTrue(Files.readString(copies.get(i)).contains("edit" + (i + 3) + "."));
+    }
 }
